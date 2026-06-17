@@ -1,0 +1,16 @@
+# Sensitive configs (real API keys + DB connection strings)
+model_config.py
+intelligent_search/db_config.py
+intelligent_search/model_config.py
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Runtime output
+log/
+output/
+
+# macOS
+.DS_Store
