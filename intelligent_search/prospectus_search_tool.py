@@ -55,8 +55,8 @@ class ProspectusSearchTool:
         # 配置信息
         self.vector_config = get_vector_db_config()
         
-        # 初始化LLM客户端（使用ali的deepseek-v3）
-        llm_config = MODEL_CONFIG["ali"]["deepseek-v3"]
+        # 初始化LLM客户端（内部检索 LLM：目录判断 + 片段筛选，纯文本任务）
+        llm_config = MODEL_CONFIG["deepseek"]["deepseek-v4-flash"]
         self.llm_client = OpenAI(
             api_key=llm_config["api_key"],
             base_url=llm_config["base_url"]

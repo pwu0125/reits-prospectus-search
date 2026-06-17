@@ -2,78 +2,72 @@
 # -*- coding: utf-8 -*-
 """
 招募说明书文件管理模块
-负责文件名查询、数据库连接等功能
+负责文件名查询、ES搜索等功能
 """
 
 import sys
 import os
 from typing import Optional
-import pymysql
+from elasticsearch import Elasticsearch
 
 # 设置路径
 current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(current_dir)
 sys.path.insert(0, parent_dir)
 
-from db_config import get_db_announcement_config
-
 
 class FileManager:
-    """招募说明书文件管理类"""
+    """招募说明书文件管理类（ES版，替代MySQL）"""
+    
+    ES_HOST = "http://localhost:9200"
+    ES_INDEX = "reits_announcements"
     
     def __init__(self):
         """初始化文件管理器"""
-        self.db_config = get_db_announcement_config()
-        print("[FileManager] 文件管理器初始化完成")
+        self.es = Elasticsearch([self.ES_HOST])
+        # Quick connectivity check
+        try:
+            self.es.info()
+            print("[FileManager] ES连接成功，文件管理器初始化完成")
+        except Exception:
+            print("[FileManager] ⚠️ ES连接失败，文件管理器初始化完成（将在查询时重试）")
     
     def determine_prospectus_file(self, fund_code: str, is_expansion: bool) -> Optional[str]:
-        """确定目标招募说明书文件名"""
+        """确定目标招募说明书文件名（从ES查询）"""
         
         print(f"[FileManager] 查询{'扩募' if is_expansion else '首发'}招募说明书文件名...")
         
         try:
-            # 建立数据库连接
-            connection = self._get_db_connection()
+            # Build ES query: fund_code + source_file contains 招募说明书
+            must_clauses = [
+                {"term": {"fund_code": fund_code}},
+                {"wildcard": {"source_file": "*招募说明书*"}},
+                {"bool": {"must_not": {"wildcard": {"source_file": "*提示性*"}}}},
+            ]
             
-            # 根据是否扩募构建不同的SQL查询
-            if is_expansion:
-                # 查询扩募招募说明书
-                sql = f"""
-                SELECT file_name, date 
-                FROM processed_files 
-                WHERE fund_code = '{fund_code}' 
-                  AND elasticsearch_database_done = 'true'
-                  AND doc_type_2 = '招募说明书'
-                  AND file_name LIKE '%扩募%'
-                  AND file_name NOT LIKE '%提示性%'
-                ORDER BY date ASC
-                LIMIT 1
-                """
+            if not is_expansion:
+                must_clauses.append(
+                    {"bool": {"must_not": {"wildcard": {"source_file": "*扩募*"}}}}
+                )
             else:
-                # 查询首发招募说明书
-                sql = f"""
-                SELECT file_name, date 
-                FROM processed_files 
-                WHERE fund_code = '{fund_code}' 
-                  AND elasticsearch_database_done = 'true'
-                  AND doc_type_2 = '招募说明书'
-                  AND file_name NOT LIKE '%扩募%'
-                  AND file_name NOT LIKE '%提示性%'
-                ORDER BY date ASC
-                LIMIT 1
-                """
+                must_clauses.append(
+                    {"wildcard": {"source_file": "*扩募*"}}
+                )
             
-            print(f"[FileManager] 执行SQL查询...")
+            body = {
+                "size": 1,
+                "query": {"bool": {"must": must_clauses}},
+                "sort": [{"date": "asc"}],
+                "_source": ["source_file", "date"],
+            }
             
-            # 执行查询
-            with connection.cursor(pymysql.cursors.DictCursor) as cursor:
-                cursor.execute(sql)
-                results = cursor.fetchall()
+            resp = self.es.search(index=self.ES_INDEX, body=body)
+            hits = resp["hits"]["hits"]
             
-            # 处理查询结果
-            if results and len(results) > 0:
-                file_name = results[0]['file_name']
-                date = results[0]['date']
+            if hits:
+                source = hits[0]["_source"]
+                file_name = source.get("source_file", "")
+                date = source.get("date", "")
                 print(f"[FileManager] 找到{'扩募' if is_expansion else '首发'}招募说明书: {file_name} (日期: {date})")
                 return file_name
             else:
@@ -83,26 +77,3 @@ class FileManager:
         except Exception as e:
             print(f"[FileManager] 查询招募说明书文件名异常: {e}")
             return None
-            
-        finally:
-            if 'connection' in locals() and connection:
-                connection.close()
-                print(f"[FileManager] 数据库连接已关闭")
-    
-    def _get_db_connection(self):
-        """获取数据库连接"""
-        try:
-            config = self.db_config
-            connection = pymysql.connect(
-                host=config["host"],
-                port=config["port"],
-                user=config["user"],
-                password=config["password"],
-                database=config["database"],
-                charset=config["charset"]
-            )
-            print(f"[FileManager] 数据库连接成功")
-            return connection
-        except Exception as e:
-            print(f"[FileManager] 数据库连接失败: {e}")
-            raise e

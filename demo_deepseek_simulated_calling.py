@@ -70,7 +70,7 @@ def _parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument("--is-expansion", action="store_true", help="是否检索扩募版招募说明书")
     parser.add_argument("--provider", default="deepseek", help="MODEL_CONFIG 中的提供商键，默认 deepseek")
-    parser.add_argument("--model", default="deepseek-reasoner", help="MODEL_CONFIG 中的模型键，默认 deepseek-reasoner")
+    parser.add_argument("--model", default="deepseek-v4-pro", help="MODEL_CONFIG 中的模型键，默认 deepseek-v4-pro")
     parser.add_argument(
         "--qa-file",
         type=Path,
@@ -618,9 +618,9 @@ def main() -> None:
         provider_lower = args.provider.lower()
         model_lower = model_cfg["model"].lower()
 
-        if provider_lower != "deepseek" or "reasoner" not in model_lower:
+        if provider_lower != "deepseek":
             msg = (
-                f"当前脚本仅支持 DeepSeek Reasoner 模型，实际配置: provider={args.provider}, "
+                f"当前脚本仅支持 DeepSeek 模型，实际配置: provider={args.provider}, "
                 f"model={model_cfg['model']}"
             )
             reasoner_result = {
