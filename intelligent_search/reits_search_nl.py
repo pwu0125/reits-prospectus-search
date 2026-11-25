@@ -124,6 +124,24 @@ class ProspectusUnifiedSearcher:
         except Exception as dt_err:  # 路由故障不阻塞检索
             logger.warning(f"[ProspectusAdapter] 表格路由旁路: {dt_err}")
 
+        # ── S5 时间感知引导（2026-11-25 挂账排期表）: 查询含时间点语义且两个路由器都没接住时,
+        # 附加 as-of 引导提示行（引用分层, 不进检索流）——T 类题("最新一期出租率")检索层无
+        # as-of 能力, 提示生成层: 分红分派走 distribution_event_asof, 运营指标核对报告期 ──
+        try:
+            from .doc_tables_router import TIMEPOINT_WORDS as _TP_WORDS
+            _q = query or ""
+            if fc and (not route_rows) and any(w in _q for w in _TP_WORDS):
+                route_rows.append(SearchResult(
+                    text="【时间点提示·非检索结果】该问题含“最新/最近”等时间点语义。分红分派类请走 "
+                         "distribution_event_asof（按披露日日级可见性）; 运营指标（出租率/车流量等）"
+                         "请以检索到的各期报告原文为准并核对报告期标注, 检索结果可能非最新一期。",
+                    page=None, chunk_id=None, score=1.0,
+                    source="asof_hint",
+                    metadata={"router": "asof_hint", "fund_code": fc},
+                ))
+        except Exception as tp_err:
+            logger.warning(f"[ProspectusAdapter] as-of 提示旁路: {tp_err}")
+
         # ── ES 关键词通道（2026-11-25 接回）──
         # 生产此前只有 FAISS 单通道(v6 实测 9/31); ES multi_match 通道按 v5 复刻口径接入,
         # 与 FAISS 做 RRF(k=60) 融合; 回退开关 KEYWORD_CHANNEL=0

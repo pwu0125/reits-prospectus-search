@@ -109,5 +109,19 @@ ids_on = [r.metadata.get("global_id") or r.source for r in r_on[:10]]
 ids_off = [r.metadata.get("global_id") or r.source for r in r_off[:10]]
 check("9 检索流逐位一致(路由只增证据不改排序)", ids_on == ids_off)
 
+print("=== S5 时间感知引导（as-of 提示行）===")
+rows_t = prospectus_searcher.search(fund_code="508066", query="508066 最新一期披露的日均车流量是多少", top_k=10)
+hint_rows = [r for r in rows_t if r.metadata.get("router") == "asof_hint"]
+check("10a T类题触发as-of提示行", len(hint_rows) == 1)
+check("10b 提示行在尾部不进检索流(前10无asof_hint)", all(
+    r.metadata.get("router") != "asof_hint" for r in rows_t[:10]))
+check("10c 提示行文本含asof引导", "distribution_event_asof" in hint_rows[0].text)
+rows_noTP = prospectus_searcher.search(fund_code="508003", query="出租率", top_k=10)
+check("10d 非时间点题不触发提示", all(
+    r.metadata.get("router") != "asof_hint" for r in rows_noTP))
+rows_r = prospectus_searcher.search(fund_code="180101", query="分红记录有哪些", top_k=10)
+check("10e 分派类已被结构化路由接住不重复提示", all(
+    r.metadata.get("router") != "asof_hint" for r in rows_r))
+
 print(f"\n=== 结果: {passed} passed / {failed} failed (总 {passed + failed}) ===")
 sys.exit(1 if failed else 0)
