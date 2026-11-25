@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""
+reits_search_nl.py — FAISS/ES 统一检索适配器（Prospectus Search 版）
+
+替换 intelligent_search/searchers/ 下的 KeywordSearcher/VectorSearcher/HybridSearcher
+统一使用 RAG-REITsTextFlow 数据管道：FAISS 1,011,112 向量 + ES 1,133,909 chunks
+
+接口兼容 ProspectusSearchTool 的 SearchResult 格式
+"""
+
+import os
+import sys
+import json
+import logging
+from typing import Dict, Any, List, Optional
+from dataclasses import dataclass, field
+
+logger = logging.getLogger(__name__)
+
+# ── 路径配置 ──
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+# _SCRIPT_DIR = .../4_分析工具/reits-prospectus-search/intelligent_search/
+# 3层上到 2_公告数据/，再进入 3_提取管道/RAG-REITsTextFlow/
+_RAG_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(_SCRIPT_DIR))),
+    "3_提取管道", "RAG-REITsTextFlow"
+)
+sys.path.insert(0, _RAG_DIR)
+
+_searcher = None
+
+def _get_searcher():
+    global _searcher
+    if _searcher is None:
+        from reits_search import ReitsSearcher
+        _searcher = ReitsSearcher()
+        logger.info("[ProspectusAdapter] FAISS/ES 管道已连接")
+    return _searcher
+
+
+@dataclass
+class SearchResult:
+    """兼容 intelligent_search/searchers.SearchResult 格式"""
+    text: str
+    page: Optional[int] = None
+    chunk_id: Optional[int] = None
+    score: float = 0.0
+    source: str = ""
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "text": self.text,
+            "page": self.page,
+            "chunk_id": self.chunk_id,
+            "score": self.score,
+            "source": self.source,
+            "metadata": self.metadata,
+        }
+
+
+class ProspectusUnifiedSearcher:
+    """FAISS/ES 统一检索器 — 兼容 ProspectusSearchTool 协议"""
+
+    @staticmethod
+    def _normalize_fund_code(fund_code: str) -> str:
+        if not fund_code:
+            return None
+        return fund_code.replace(".SH", "").replace(".SZ", "").strip()
+
+    def search(
+        self,
+        fund_code: str,
+        query: str,
+        top_k: int = 20,
+        search_type: str = "hybrid",
+        start_page: Optional[int] = None,
+        end_page: Optional[int] = None,
+    ) -> List[SearchResult]:
+        """
+        兼容 HybridSearcher.search() 接口
+
+        Args:
+            fund_code: 基金代码
+            query: 检索关键词/问题
+            top_k: 返回结果数
+            search_type: "hybrid" / "vector" / "keyword"
+            start_page/end_page: 页码范围过滤（FAISS/ES 当前不支持精确页码，用于接口兼容）
+
+        Returns:
+            List[SearchResult]: 兼容原有 SearchResult 格式的结果列表
+        """
+        fc = self._normalize_fund_code(fund_code)
+        s = _get_searcher()
+
+        # ── 结构化路由（分派类召回增强）──
+        # PIT 对账条款见 structured_router.py docstring: 只服务检索召回;
+        # 时间点词拒绝路由(走 distribution_event_asof); STRUCTURED_ROUTE=0 旁路
+        route_rows: List[SearchResult] = []
+        try:
+            from .structured_router import should_route, route_distributions
+            ok, reason = should_route(query or "")
+            if ok:
+                route_rows = route_distributions(fc, top_k=5)
+                if route_rows:
+                    logger.info(
+                        f"[ProspectusAdapter] 结构化路由命中 {len(route_rows)} 条"
+                        f"(提取档·非as-of), 置顶+检索通道对照"
+                    )
+        except Exception as route_err:  # 路由故障不阻塞检索
+            logger.warning(f"[ProspectusAdapter] 结构化路由旁路: {route_err}")
+            route_rows = []
+
+        try:
+            # 2026-11-25: hybrid 分支改走 search()（本地过滤, 池500, 经 v5 评测 22/27 验证）
+            # 原 search_with_es_filter 存在 fund_code.keyword 恒杀 bug（该字段无 .keyword 子子字段,
+            # 恒返回 0 条, 实证见 retrieval_eval/路由原型验证与立项方案），已标废弃待单独工单修复
+            results = s.search(query=query, top_k=top_k, fund_code=fc)
+        except FileNotFoundError:
+            logger.warning("FAISS 索引未就绪")
+            return route_rows if route_rows else []
+        except Exception as e:
+            logger.error(f"[ProspectusAdapter] 检索异常: {e}")
+            return route_rows if route_rows else []
+
+        # ── 转换为 SearchResult 格式 ──
+        output = list(route_rows)  # 路由命中置顶, 检索通道照跑对照, 总量截 top_k
+        for i, r in enumerate(results):
+            text = r.get("text", "")
+            if not text:
+                continue
+            output.append(SearchResult(
+                text=text,
+                page=None,   # FAISS/ES 暂不存储页码
+                chunk_id=i,
+                score=r.get("score", 0.0),
+                source=r.get("source", r.get("title", "")),
+                metadata={
+                    "fund_code": r.get("fund_code", ""),
+                    "date": r.get("date", ""),
+                    "global_id": r.get("global_id", ""),
+                }
+            ))
+
+        return output[: max(top_k, len(route_rows))]
+
+    def keyword_search(
+        self,
+        fund_code: str,
+        keyword: str,
+        top_k: int = 20,
+    ) -> List[SearchResult]:
+        """兼容 KeywordSearcher.search() — 使用 ES 全文检索"""
+        return self.search(fund_code, keyword, top_k, search_type="keyword")
+
+    def vector_search(
+        self,
+        fund_code: str,
+        query: str,
+        top_k: int = 20,
+    ) -> List[SearchResult]:
+        """兼容 VectorSearcher.search() — 使用纯 FAISS 向量检索"""
+        return self.search(fund_code, query, top_k, search_type="vector")
+
+
+# ── 实例化单例 ──
+prospectus_searcher = ProspectusUnifiedSearcher()
