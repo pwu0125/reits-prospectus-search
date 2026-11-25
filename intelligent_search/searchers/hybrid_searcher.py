@@ -27,8 +27,11 @@ class HybridSearcher(BaseSearcher):
         # 初始化两个子检索器
         self.keyword_searcher = KeywordSearcher()
         self.vector_searcher = VectorSearcher()
+        # 融合策略: rrf(默认,名次融合,2026-11-25 评测对照 78% vs 72%) / vector_first(旧字典序,回退用)
+        # 回退开关: 环境变量 HYBRID_FUSION=vector_first 即恢复旧行为,无需改代码
+        self.fusion_method = os.environ.get("HYBRID_FUSION", "rrf")
         
-        print("[HybridSearcher] 混合检索器初始化完成")
+        print(f"[HybridSearcher] 混合检索器初始化完成 (融合策略: {self.fusion_method})")
     
     def _initialize_connection(self):
         """初始化连接（由子检索器处理）"""
@@ -99,7 +102,9 @@ class HybridSearcher(BaseSearcher):
             )
             
             # 3. 合并去重（最多保留两路检索的全部不重复结果）
-            merged_results = self._merge_and_deduplicate(vector_results, keyword_results)
+            merged_results = self._merge_and_deduplicate(
+                vector_results, keyword_results, fusion=self.fusion_method
+            )
 
             final_results = merged_results
             print(f"[HybridSearcher] 混合检索完成，返回 {len(final_results)} 条结果")
@@ -112,11 +117,19 @@ class HybridSearcher(BaseSearcher):
     def _merge_and_deduplicate(
         self,
         vector_results: List[SearchResult],
-        keyword_results: List[SearchResult]
+        keyword_results: List[SearchResult],
+        fusion: str = "rrf"
     ) -> List[SearchResult]:
-        """合并两种检索结果并去重"""
+        """合并两种检索结果并去重
         
-        print(f"[HybridSearcher] 开始合并去重...")
+        fusion:
+          "rrf"          — RRF 倒数排名融合(k=60, 名次贡献跨通道可比)。
+                           依据: 2026-11-25 黄金问评测 18 题, RRF 78% vs 向量优先 72%
+                           (retrieval_eval/RRF_盘点报告_20261125.md)
+          "vector_first" — 旧字典序: 向量结果全部排前, 关键词补位(回退用)
+        """
+        
+        print(f"[HybridSearcher] 开始合并去重 (融合策略: {fusion})...")
         print(f"  - 向量检索结果: {len(vector_results)} 条")
         print(f"  - 关键词检索结果: {len(keyword_results)} 条")
         
@@ -167,11 +180,36 @@ class HybridSearcher(BaseSearcher):
         print(f"  - 仅关键词检索: {len(keyword_only)} 条")
         print(f"  - 两种方法都命中: {len(both_methods)} 条")
         
-        # 按分数排序（向量检索结果在前，相同来源内按分数降序）
-        all_results.sort(key=lambda x: (
-            0 if "vector" in x.from_methods else 1,  # 向量结果优先
-            -x.score  # 分数降序
-        ))
+        # 排序: 按融合策略
+        if fusion == "rrf":
+            # RRF 倒数排名融合: 每通道独立名次, 跨通道按名次贡献合分(分数空间不同,名次可比)
+            rrf_k = 60
+            v_rank = {}
+            for i, r in enumerate(vector_results):
+                if r.global_id not in v_rank:
+                    v_rank[r.global_id] = i
+            k_rank = {}
+            for i, r in enumerate(keyword_results):
+                if r.global_id not in k_rank:
+                    k_rank[r.global_id] = i
+
+            def _rrf_score(x):
+                s = 0.0
+                if x.global_id in v_rank:
+                    s += 1.0 / (rrf_k + v_rank[x.global_id] + 1)
+                if x.global_id in k_rank:
+                    s += 1.0 / (rrf_k + k_rank[x.global_id] + 1)
+                return s
+
+            all_results.sort(key=lambda x: (-_rrf_score(x), -x.score))
+            print(f"[HybridSearcher] 已按 RRF(k={rrf_k}) 融合排序")
+        else:
+            # 旧策略: 向量检索结果在前（相同来源内按分数降序）
+            all_results.sort(key=lambda x: (
+                0 if "vector" in x.from_methods else 1,  # 向量结果优先
+                -x.score  # 分数降序
+            ))
+            print("[HybridSearcher] 已按向量优先字典序排序(vector_first)")
         
         return all_results
     
