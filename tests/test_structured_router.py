@@ -32,6 +32,8 @@ def check(name, cond):
 
 
 print("=== 触发矩阵 ===")
+ok, reason = should_route("180101 的可供分配金额是多少")
+check("0 可供分配类排除(方案边界)", ok is False and "excluded" in reason)
 ok, reason = should_route("180101 最近一次分红是多少")
 check("1 时间点词拒绝(最近)", ok is False and "timepoint" in reason)
 ok, reason = should_route("508056 最新分红方案")

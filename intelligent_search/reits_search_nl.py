@@ -111,25 +111,67 @@ class ProspectusUnifiedSearcher:
             logger.warning(f"[ProspectusAdapter] 结构化路由旁路: {route_err}")
             route_rows = []
 
+        # ── ES 关键词通道（2026-11-25 接回）──
+        # 生产此前只有 FAISS 单通道(v6 实测 9/31); ES multi_match 通道按 v5 复刻口径接入,
+        # 与 FAISS 做 RRF(k=60) 融合; 回退开关 KEYWORD_CHANNEL=0
+        es_rows: List[SearchResult] = []
+        if os.environ.get("KEYWORD_CHANNEL", "1") == "1" and (query or "").strip():
+            try:
+                import requests as _rq
+                es_body = {
+                    "size": top_k,
+                    "query": {"bool": {
+                        "must": [{"multi_match": {
+                            "query": query, "fields": ["text"],
+                            "type": "best_fields", "fuzziness": "AUTO"}}],
+                        "filter": [{"term": {"fund_code": fc}}] if fc else [],
+                    }},
+                    "_source": ["text", "fund_code", "date", "source_file", "global_id"],
+                }
+                es_host = os.environ.get("ES_HOST", "http://localhost:9200")
+                resp = _rq.post(f"{es_host}/reits_announcements/_search",
+                                json=es_body, timeout=15)
+                resp.raise_for_status()
+                for hi, h in enumerate(resp.json()["hits"]["hits"]):
+                    src = h["_source"]
+                    es_rows.append(SearchResult(
+                        text=src.get("text", ""),
+                        page=None,
+                        chunk_id=None,
+                        score=float(h.get("_score", 0.0)),
+                        source=src.get("source_file", ""),
+                        metadata={
+                            "fund_code": src.get("fund_code", ""),
+                            "date": src.get("date", ""),
+                            "global_id": h["_id"],
+                            "channel": "es_keyword",
+                        },
+                    ))
+            except Exception as es_err:
+                logger.warning(f"[ProspectusAdapter] ES 关键词通道旁路: {es_err}")
+                es_rows = []
+
         try:
-            # 2026-11-25: hybrid 分支改走 search()（本地过滤, 池500, 经 v5 评测 22/27 验证）
+            # 2026-11-25: 走 search()（本地过滤, 池500, 经 v5 评测验证）
             # 原 search_with_es_filter 存在 fund_code.keyword 恒杀 bug（该字段无 .keyword 子子字段,
             # 恒返回 0 条, 实证见 retrieval_eval/路由原型验证与立项方案），已标废弃待单独工单修复
             results = s.search(query=query, top_k=top_k, fund_code=fc)
         except FileNotFoundError:
             logger.warning("FAISS 索引未就绪")
-            return route_rows if route_rows else []
+            fallback = route_rows + es_rows
+            return fallback[: max(top_k, len(route_rows))] if fallback else []
         except Exception as e:
             logger.error(f"[ProspectusAdapter] 检索异常: {e}")
-            return route_rows if route_rows else []
+            fallback = route_rows + es_rows
+            return fallback[: max(top_k, len(route_rows))] if fallback else []
 
         # ── 转换为 SearchResult 格式 ──
-        output = list(route_rows)  # 路由命中置顶, 检索通道照跑对照, 总量截 top_k
+        faiss_rows: List[SearchResult] = []
         for i, r in enumerate(results):
             text = r.get("text", "")
             if not text:
                 continue
-            output.append(SearchResult(
+            faiss_rows.append(SearchResult(
                 text=text,
                 page=None,   # FAISS/ES 暂不存储页码
                 chunk_id=i,
@@ -139,10 +181,41 @@ class ProspectusUnifiedSearcher:
                     "fund_code": r.get("fund_code", ""),
                     "date": r.get("date", ""),
                     "global_id": r.get("global_id", ""),
+                    "channel": "faiss",
                 }
             ))
 
-        return output[: max(top_k, len(route_rows))]
+        # ── 融合: 路由行置顶 + FAISS/ES 双通道 RRF(k=60)（与 HybridSearcher 同款参数）──
+        def _gid(r: SearchResult) -> str:
+            return r.metadata.get("global_id") or f"route::{r.source}"
+
+        faiss_rank: Dict[str, int] = {}
+        for i, r in enumerate(faiss_rows):
+            faiss_rank.setdefault(_gid(r), i)
+        es_rank: Dict[str, int] = {}
+        for i, r in enumerate(es_rows):
+            es_rank.setdefault(_gid(r), i)
+        rrf_k = 60
+
+        def _rrf_score(r: SearchResult) -> float:
+            g = _gid(r)
+            sc = 0.0
+            if g in faiss_rank:
+                sc += 1.0 / (rrf_k + faiss_rank[g] + 1)
+            if g in es_rank:
+                sc += 1.0 / (rrf_k + es_rank[g] + 1)
+            return sc
+
+        merged = []
+        seen: set = set()
+        for r in route_rows + sorted(faiss_rows + es_rows, key=_rrf_score, reverse=True):
+            g = _gid(r)
+            if g in seen:
+                continue
+            seen.add(g)
+            merged.append(r)
+
+        return merged[: max(top_k, len(route_rows))]
 
     def keyword_search(
         self,

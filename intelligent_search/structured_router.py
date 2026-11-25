@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 DISTRIB_KEYWORDS = ("分红", "派息", "分派", "分配")
 TIMEPOINT_WORDS = ("最近", "最新", "上次", "上一次", "这一次", "何时",
                    "什么时候", "哪天", "哪一天", "多少次", "几次")
+# 负向排除(PIT/方案边界): "可供分配金额"含"分配"字样但属检索子域(结构化库字段NaN), 一期不路由
+EXCLUDE_WORDS = ("可供分配",)
 
 # DuckDB 路径（read_only 打开; 禁指向隔离快照或写入连接）
 DEFAULT_DUCKDB_PATH = os.path.join(
@@ -45,6 +47,8 @@ def should_route(query: str) -> Tuple[bool, str]:
         return False, "disabled"
     if not query:
         return False, "empty"
+    if any(w in query for w in EXCLUDE_WORDS):
+        return False, "excluded(可供分配类回落检索)"
     if any(w in query for w in TIMEPOINT_WORDS):
         return False, "timepoint(走 distribution_event_asof)"
     if not any(w in query for w in DISTRIB_KEYWORDS):
