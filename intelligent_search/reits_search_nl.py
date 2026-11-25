@@ -111,6 +111,19 @@ class ProspectusUnifiedSearcher:
             logger.warning(f"[ProspectusAdapter] 结构化路由旁路: {route_err}")
             route_rows = []
 
+        # ── 指标表格路由（二期: doc_tables 表格解析档召回）──
+        # 触发词表与排除规则见 doc_tables_router.py; DOC_TABLES_ROUTE=0 旁路
+        try:
+            from .doc_tables_router import should_route as dt_should_route, route_metric_tables
+            dt_ok, dt_reason = dt_should_route(query or "")
+            if dt_ok:
+                dt_rows = route_metric_tables(fc, query or "", top_k=3)
+                if dt_rows:
+                    logger.info(f"[ProspectusAdapter] 表格路由命中 {len(dt_rows)} 行(表格解析档), 置顶")
+                    route_rows = route_rows + dt_rows
+        except Exception as dt_err:  # 路由故障不阻塞检索
+            logger.warning(f"[ProspectusAdapter] 表格路由旁路: {dt_err}")
+
         # ── ES 关键词通道（2026-11-25 接回）──
         # 生产此前只有 FAISS 单通道(v6 实测 9/31); ES multi_match 通道按 v5 复刻口径接入,
         # 与 FAISS 做 RRF(k=60) 融合; 回退开关 KEYWORD_CHANNEL=0
@@ -185,10 +198,11 @@ class ProspectusUnifiedSearcher:
                 }
             ))
 
-        # ── 融合: 路由行置顶 + FAISS/ES 双通道 RRF(k=60)（与 HybridSearcher 同款参数）──
+        # ── 融合: 路由行置顶(上限 3, 减少对检索位挤压) + FAISS/ES 双通道 RRF(k=60) ──
         def _gid(r: SearchResult) -> str:
             return r.metadata.get("global_id") or f"route::{r.source}"
 
+        route_top = route_rows[:3]
         faiss_rank: Dict[str, int] = {}
         for i, r in enumerate(faiss_rows):
             faiss_rank.setdefault(_gid(r), i)
@@ -208,14 +222,16 @@ class ProspectusUnifiedSearcher:
 
         merged = []
         seen: set = set()
-        for r in route_rows + sorted(faiss_rows + es_rows, key=_rrf_score, reverse=True):
+        for r in route_top + sorted(faiss_rows + es_rows, key=_rrf_score, reverse=True):
             g = _gid(r)
             if g in seen:
                 continue
             seen.add(g)
             merged.append(r)
 
-        return merged[: max(top_k, len(route_rows))]
+        # 2026-11-25: 路由行「附加不挤占」——检索行保持完整 top_k（v6 实测路由行置顶会挤出
+        # rank8/9 的真命中造成回归损失 A1/B7）, 总量 = 置顶路由行数 + top_k
+        return merged[: len(route_top) + top_k]
 
     def keyword_search(
         self,
