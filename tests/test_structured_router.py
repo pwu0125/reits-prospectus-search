@@ -88,14 +88,26 @@ print("=== 统一入口集成(reits_search_nl) ===")
 from intelligent_search.reits_search_nl import prospectus_searcher  # noqa: E402
 
 rows7 = prospectus_searcher.search(fund_code="180101", query="分红记录有哪些", top_k=10)
-check("7a 路由行置顶", len(rows7) > 0 and rows7[0].metadata.get("router") == "structured_router/distribution_events")
-check("7b 检索通道对照仍在", any("router" not in r.metadata or r.metadata.get("router") is None for r in rows7))
-check("7c 检索行不被路由行挤占(路由置顶≤3,检索行≥5)", sum(
-    1 for r in rows7 if r.metadata.get("router") is None) >= 5)
+check("7a 检索流前10纯净(无路由行)", len(rows7) >= 10 and all(
+    r.metadata.get("router") is None for r in rows7[:10]))
+check("7b 路由证据在尾部(引用分层)", any(
+    r.metadata.get("router") == "structured_router/distribution_events" for r in rows7[10:]))
+check("7c 检索流完整 top_k(检索行≥10)", sum(
+    1 for r in rows7 if r.metadata.get("router") is None) >= 10)
+check("7d last_route_evidence 可读", len(getattr(prospectus_searcher, "last_route_evidence", [])) > 0)
 rows8 = prospectus_searcher.search(fund_code="508003", query="出租率", top_k=10)
-check("8 结构化路由零干扰(非分派题不触发DuckDB路由)", len(rows8) > 0 and all(
-    r.metadata.get("router") != "structured_router/distribution_events" for r in rows8))
-check("8b 表格路由行置顶(508003出租率题)", any(r.metadata.get("router") == "doc_tables_router" for r in rows8))
+check("8 表格路由行在尾部(508003出租率题)", any(r.metadata.get("router") == "doc_tables_router" for r in rows8[10:]))
+
+print("=== 零回归硬断言: 路由开关前后检索流逐位一致 ===")
+r_on = prospectus_searcher.search(fund_code="180101", query="出租率是多少", top_k=10)
+os.environ["STRUCTURED_ROUTE"] = "0"
+os.environ["DOC_TABLES_ROUTE"] = "0"
+r_off = prospectus_searcher.search(fund_code="180101", query="出租率是多少", top_k=10)
+os.environ["STRUCTURED_ROUTE"] = "1"
+os.environ["DOC_TABLES_ROUTE"] = "1"
+ids_on = [r.metadata.get("global_id") or r.source for r in r_on[:10]]
+ids_off = [r.metadata.get("global_id") or r.source for r in r_off[:10]]
+check("9 检索流逐位一致(路由只增证据不改排序)", ids_on == ids_off)
 
 print(f"\n=== 结果: {passed} passed / {failed} failed (总 {passed + failed}) ===")
 sys.exit(1 if failed else 0)

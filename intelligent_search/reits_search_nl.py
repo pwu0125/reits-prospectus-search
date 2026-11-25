@@ -198,11 +198,10 @@ class ProspectusUnifiedSearcher:
                 }
             ))
 
-        # ── 融合: 路由行置顶(上限 3, 减少对检索位挤压) + FAISS/ES 双通道 RRF(k=60) ──
+        # ── 融合: FAISS/ES 双通道 RRF(k=60) 纯检索流（引用分层, 路由行不进排序流）──
         def _gid(r: SearchResult) -> str:
             return r.metadata.get("global_id") or f"route::{r.source}"
 
-        route_top = route_rows[:3]
         faiss_rank: Dict[str, int] = {}
         for i, r in enumerate(faiss_rows):
             faiss_rank.setdefault(_gid(r), i)
@@ -220,18 +219,17 @@ class ProspectusUnifiedSearcher:
                 sc += 1.0 / (rrf_k + es_rank[g] + 1)
             return sc
 
-        merged = []
-        seen: set = set()
-        for r in route_top + sorted(faiss_rows + es_rows, key=_rrf_score, reverse=True):
-            g = _gid(r)
-            if g in seen:
-                continue
-            seen.add(g)
-            merged.append(r)
+        # 检索流: 纯 FAISS/ES RRF top_k（与路由关闭时逐位一致, 零挤位——2026-11-25 v6 实测
+        # 路由行置顶会挤出 rank8/9 真命中造成 A1/B7 回归, 甲方案引用分层后消除）
+        merged = sorted(faiss_rows + es_rows, key=_rrf_score, reverse=True)[:top_k]
 
-        # 2026-11-25: 路由行「附加不挤占」——检索行保持完整 top_k（v6 实测路由行置顶会挤出
-        # rank8/9 的真命中造成回归损失 A1/B7）, 总量 = 置顶路由行数 + top_k
-        return merged[: len(route_top) + top_k]
+        # 路由证据: 附加在列表尾部（引用分层）——生成层全量遍历时可见且强制回链,
+        # 不占检索窗口; 判定/口径单独评估（route_only 通道）, 不用检索 Hit@10 衡量
+        merged = merged + route_rows
+
+        # 记录路由证据供消费方读取（search 返回类型保持 List[SearchResult] 不变）
+        self.last_route_evidence = list(route_rows)
+        return merged
 
     def keyword_search(
         self,
