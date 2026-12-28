@@ -31,7 +31,9 @@ from core.directory_searcher import DirectorySearcher
 from utils.page_utils import PageUtils
 from utils.chunk_utils import ChunkUtils
 from utils.chunk_selector import ChunkSelector
-from searchers import KeywordSearcher, VectorSearcher, HybridSearcher, SearchResult
+from searchers import KeywordSearcher, SearchResult  # 保留 KeywordSearcher 用于文件级语块获取
+# 🆕 FAISS/ES 统一检索适配层
+from .reits_search_nl import prospectus_searcher
 
 
 # 默认的检索意图到检索模式的映射，可根据需要手动调整
@@ -69,10 +71,9 @@ class ProspectusSearchTool:
         self.directory_searcher = DirectorySearcher(self.llm_client, self.llm_model)
         self.chunk_selector = ChunkSelector(self.llm_client, self.llm_model)
         
-        # 初始化检索器（懒加载，在使用时才创建）
-        self._keyword_searcher = None
-        self._vector_searcher = None
-        self._hybrid_searcher = None
+        # 初始化检索器
+        self._keyword_searcher = None  # 保留：文件级语块获取
+        # 🆕 vector/hybrid 检索已由 reits_search_nl.py 统一替代
 
         # 检索意图到检索模式的映射，可根据业务需要在此调整
         self.intent_mode_map = DEFAULT_INTENT_MODE_MAP.copy()
@@ -368,43 +369,17 @@ class ProspectusSearchTool:
         chunk_range: Optional[tuple],
         intent: str
     ) -> List[SearchResult]:
-        """执行指定模式的检索"""
+        """🆕 FAISS/ES 统一检索 — 替代 keyword/vector/hybrid 三引擎"""
         try:
-            if search_mode == "keyword":
-                searcher = self._get_keyword_searcher()
-                return searcher.search(
-                    search_info,
-                    fund_code,
-                    source_file,
-                    top_k=10,
-                    chunk_range=chunk_range,
-                    intent=intent
-                )
-            elif search_mode == "vector":
-                searcher = self._get_vector_searcher()
-                return searcher.search(
-                    search_info,
-                    fund_code,
-                    source_file,
-                    top_k=10,
-                    chunk_range=chunk_range,
-                    intent=intent
-                )
-            elif search_mode == "hybrid":
-                searcher = self._get_hybrid_searcher()
-                return searcher.search(
-                    search_info,
-                    fund_code,
-                    source_file,
-                    top_k=10,
-                    chunk_range=chunk_range,
-                    intent=intent
-                )
-            else:
-                print(f"[ProspectusSearchTool] 未知的检索模式: {search_mode}")
-                return []
+            search_type = "hybrid" if search_mode in ("vector", "hybrid") else "keyword"
+            return prospectus_searcher.search(
+                fund_code=fund_code,
+                query=search_info,
+                top_k=10,
+                search_type=search_type,
+            )
         except Exception as e:
-            print(f"[ProspectusSearchTool] 执行检索失败: {e}")
+            print(f"[ProspectusSearchTool] FAISS/ES 检索失败: {e}")
             return []
     
     def _apply_range_filter(
@@ -578,27 +553,20 @@ class ProspectusSearchTool:
             self._keyword_searcher = KeywordSearcher()
         return self._keyword_searcher
     
-    def _get_vector_searcher(self) -> VectorSearcher:
-        """获取向量检索器（懒加载）"""
-        if self._vector_searcher is None:
-            self._vector_searcher = VectorSearcher()
-        return self._vector_searcher
+    def _get_vector_searcher(self):
+        """⚠️ 已废弃 — 向量检索已由 reits_search_nl 统一替代"""
+        return None
     
-    def _get_hybrid_searcher(self) -> HybridSearcher:
-        """获取混合检索器（懒加载）"""
-        if self._hybrid_searcher is None:
-            self._hybrid_searcher = HybridSearcher()
-        return self._hybrid_searcher
+    def _get_hybrid_searcher(self):
+        """⚠️ 已废弃 — 混合检索已由 reits_search_nl 统一替代"""
+        return None
     
     def close_connections(self):
         """关闭所有连接"""
         try:
             if self._keyword_searcher:
                 self._keyword_searcher.close_connection()
-            if self._vector_searcher:
-                self._vector_searcher.close_connection()
-            if self._hybrid_searcher:
-                self._hybrid_searcher.close_connection()
+            # 🆕 vector/hybrid 已由 FAISS/ES 替代，无需关闭
             print("[ProspectusSearchTool] 所有连接已关闭")
         except Exception as e:
             print(f"[ProspectusSearchTool] 关闭连接时出错: {e}")
